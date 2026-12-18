@@ -490,6 +490,79 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
             if channel_types:
                 raw.set_channel_types(channel_types, on_unit_change='ignore')
 
+    # Adapted from MNE-BIDS (mne_bids/dig.py):
+    # _ensure_fiducials_ctf_head().
+    # Original implementation by the MNE-BIDS developers, distributed
+    # under the BSD-3-Clause license.
+    @staticmethod
+    def _ensure_fiducials_ctf_head(montage: mne.channels.DigMontage) -> None:
+        """Synthesize approximate fiducial points for a ctf_head montage.
+
+        When electrode positions are in the ``ctf_head`` coordinate frame
+        but fiducial landmarks (nasion, LPA, RPA) are absent, estimate their
+        positions from the electrode geometry.
+
+        In the CTF/ALS coordinate system:
+        - +X points toward the nasion (anterior).
+        - +Y points toward the left preauricular point.
+        - -Y points toward the right preauricular point.
+        - +Z points upward.
+
+        The montage is modified in place.
+
+        Parameters
+        ----------
+        montage : mne.channels.DigMontage
+            The montage in ``ctf_head`` coordinate frame.
+        """
+        pos = montage.get_positions()
+
+        if pos["coord_frame"] != "ctf_head":
+            return
+
+        # Check if fiducials already exist
+        if pos.get("nasion") is not None:
+            return
+
+        ch_pos = pos["ch_pos"]
+        locs = numpy.asarray(list(ch_pos.values()))
+
+        if locs.size == 0:
+            return
+
+        locs = locs[~numpy.any(~numpy.isfinite(locs), axis=1)]
+
+        if locs.size == 0:
+            return
+
+        # Estimate head radius from the electrode distribution
+        centroid = locs.mean(axis=0)
+        dists = numpy.linalg.norm(locs - centroid, axis=1)
+        head_radius = numpy.median(dists)
+
+        warnings.warn(
+            "No fiducial points found for ctf_head montage. Synthesizing "
+            "approximate fiducials (nasion, LPA, RPA) from electrode geometry "
+            f"with estimated head radius {head_radius:.4f}.",
+            stacklevel=2,
+        )
+
+        # Estimate fiducial positions in CTF/ALS coordinates
+        nasion = numpy.array([head_radius, 0.0, 0.0])
+        lpa = numpy.array([0.0, head_radius, 0.0])
+        rpa = numpy.array([0.0, -head_radius, 0.0])
+
+        # Add fiducials while preserving the existing electrode positions
+        new_montage = mne.channels.make_dig_montage(
+            ch_pos=ch_pos,
+            nasion=nasion,
+            lpa=lpa,
+            rpa=rpa,
+            coord_frame="ctf_head",
+        )
+
+        montage.dig = new_montage.dig
+
     @staticmethod
     def _find_bids_electrodes(path: BIDSPath) -> tuple[Path, Path] | None:
         """Find the BIDS electrode sidecar pair for an EEG recording.
@@ -546,6 +619,10 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
             for name, x, y, z in zip(elec_df.loc[valid, 'name'], numeric.loc[valid, 'x'], numeric.loc[valid, 'y'], numeric.loc[valid, 'z'])
         }
         montage = mne.channels.make_dig_montage(ch_pos=ch_pos, coord_frame=coord_frame)
+
+        if montage is not None and montage.get_positions()['coord_frame'] == 'ctf_head':
+            RawSourceInput._ensure_fiducials_ctf_head(montage)
+
         raw.set_montage(montage, on_missing='warn')
 
 

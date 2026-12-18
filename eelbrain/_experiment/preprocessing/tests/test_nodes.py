@@ -64,6 +64,127 @@ def test_read_raw_applies_bids_channels(tmp_path):
     assert raw_read.info['line_freq'] == 60.
 
 
+def test_ensure_fiducials_ctf_head():
+    "Missing ctf_head fiducials are synthesized in place in the CTF/ALS directions."
+    ch_pos = {
+        'Fp1': np.array([.08, .03, .04]),
+        'Cz': np.array([0., 0., .09]),
+        'POz': np.array([-.06, 0., .06]),
+        'Oz': np.array([-.08, -.02, .03]),
+    }
+    montage = mne.channels.make_dig_montage(ch_pos=ch_pos, coord_frame='ctf_head')
+    positions = montage.get_positions()
+    for fiducial in ('nasion', 'lpa', 'rpa'):
+        assert positions[fiducial] is None
+
+    with pytest.warns(UserWarning, match='No fiducial points found for ctf_head montage'):
+        RawSourceInput._ensure_fiducials_ctf_head(montage)
+
+    positions = montage.get_positions()
+    assert positions['coord_frame'] == 'ctf_head'
+    for fiducial in ('nasion', 'lpa', 'rpa'):
+        assert positions[fiducial] is not None
+    assert positions['nasion'][0] > 0
+    assert positions['lpa'][1] > 0
+    assert positions['rpa'][1] < 0
+
+    # Ensures existing ctf_head fiducials are not overwritten
+    ch_pos = {'Fp1': np.array([.08, .03, .04])}
+    fiducials = {
+        'nasion': np.array([.1, .01, .02]),
+        'lpa': np.array([.01, .08, .03]),
+        'rpa': np.array([-.01, -.08, .03]),
+    }
+    montage = mne.channels.make_dig_montage(
+        ch_pos=ch_pos,
+        coord_frame='ctf_head',
+        **fiducials,
+    )
+
+    RawSourceInput._ensure_fiducials_ctf_head(montage)
+
+    positions = montage.get_positions()
+    for name, pos in fiducials.items():
+        np.testing.assert_array_equal(positions[name], pos)
+
+    # Ensures fiducials are not synthesized when every electrode position is NaN
+    ch_pos = {
+        'Fp1': np.full(3, np.nan),
+        'Cz': np.full(3, np.nan),
+        'POz': np.full(3, np.nan),
+        'Oz': np.full(3, np.nan),
+    }
+    montage = mne.channels.make_dig_montage(ch_pos=ch_pos, coord_frame='ctf_head')
+
+    RawSourceInput._ensure_fiducials_ctf_head(montage)
+
+    positions = montage.get_positions()
+    for fiducial in ('nasion', 'lpa', 'rpa'):
+        assert positions[fiducial] is None
+
+    # Ensures montage outside ctf_head is left unchanged
+    ch_pos = {'Fp1': np.array([.08, .03, .04])}
+    montage = mne.channels.make_dig_montage(ch_pos=ch_pos, coord_frame='head')
+
+    RawSourceInput._ensure_fiducials_ctf_head(montage)
+
+    positions = montage.get_positions()
+    assert positions['coord_frame'] == 'head'
+    assert positions['nasion'] is None
+    assert positions['lpa'] is None
+    assert positions['rpa'] is None
+    np.testing.assert_array_equal(positions['ch_pos']['Fp1'], ch_pos['Fp1'])
+
+
+def test_load_raw_applies_ctf_head_electrodes(tmp_path):
+    "RawSourceInput transforms CTF-head BIDS electrode positions to head coordinates."
+    ch_pos = {
+        'Fp1': np.array([.08, .03, .04]),
+        'Cz': np.array([0., 0., .09]),
+        'POz': np.array([-.06, 0., .06]),
+        'Oz': np.array([-.08, -.02, .03]),
+    }
+    bids_path = BIDSPath(
+        root=tmp_path,
+        subject='01',
+        task='test',
+        datatype='eeg',
+        suffix='eeg',
+        extension='.fif',
+    )
+    bids_path.fpath.parent.mkdir(parents=True)
+    info = mne.create_info(list(ch_pos), 100., 'eeg')
+    raw = mne.io.RawArray(np.zeros((len(ch_pos), 10)), info, verbose='error')
+    raw.save(bids_path.fpath, overwrite=True, verbose='error')
+
+    electrodes_path = bids_path.copy().update(suffix='electrodes', extension='.tsv').fpath
+    pd.DataFrame([
+        {'name': name, 'x': pos[0], 'y': pos[1], 'z': pos[2]}
+        for name, pos in ch_pos.items()
+    ]).to_csv(electrodes_path, sep='\t', index=False)
+    coordsystem_path = bids_path.copy().update(suffix='coordsystem', extension='.json').fpath
+    coordsystem_path.write_text('{"EEGCoordinateSystem": "CTF", "EEGCoordinateUnits": "m"}')
+
+    node = RawSourceInput('raw', RawSource(), '.fif')
+    ctx = SimpleNamespace(
+        root=tmp_path,
+        state={'subject': '01', 'task': 'test'},
+        datatype='eeg',
+        options={'noise': False},
+    )
+    with pytest.warns(UserWarning, match='Synthesizing approximate fiducials'):
+        raw_loaded = node._load_raw(ctx, preload=False)
+
+    positions = raw_loaded.get_montage().get_positions()
+    assert positions['coord_frame'] == 'head'
+    expected_head_pos = {
+        name: np.array([-pos[1], pos[0], pos[2]])
+        for name, pos in ch_pos.items()
+    }
+    for name, pos in expected_head_pos.items():
+        np.testing.assert_allclose(positions['ch_pos'][name], pos)
+
+
 def generate_head_positions(n: int) -> np.ndarray:
     """Synthetic (n, 10) head positions in MaxFilter format"""
     out = np.empty((n, 10))
